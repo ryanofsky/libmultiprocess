@@ -102,16 +102,36 @@ in crossPkgs.mkShell {
     libtool
     ninja
     pkg-config
+<<<<<<< HEAD
   ] ++ lib.optionals useLlvm [
     include-what-you-use
     clang
     valgrind
+||||||| parent of 9aaec24 (nix: list clang-tools before clang so its tools find standard headers)
+  ] ++ lib.optional (gcc != null) gcc ++ lib.optionals (!minimal) [
+    clang
+=======
+  ] ++ lib.optional (gcc != null) gcc ++ lib.optionals (!minimal) [
+    # List clang-tools before clang so its wrapped tools take PATH priority
+    # (the first package in the list wins). Both packages provide the same
+    # tools (clangd, clang-tidy, clang-check, ...), but the clang package's
+    # copies are unwrapped and cannot find standard library headers like
+    # <cstddef>, while the clang-tools copies are wrapper scripts that add
+    # the C and C++ standard library include paths.
+    # https://web.archive.org/web/20260311024938/https://blog.kotatsu.dev/posts/2024-04-10-nixpkgs-clangd-missing-headers/
+    # https://github.com/NixOS/nixpkgs/issues/76486
+>>>>>>> 9aaec24 (nix: list clang-tools before clang so its tools find standard headers)
     clang-tools
+<<<<<<< HEAD
 <<<<<<< HEAD
   ] ++ lib.optional (gcc != null) gcc;
 ||||||| parent of a63e859 (ci: Provide IWYU only in non-minimal shells)
   ];
 =======
+||||||| parent of 9aaec24 (nix: list clang-tools before clang so its tools find standard headers)
+=======
+    clang
+>>>>>>> 9aaec24 (nix: list clang-tools before clang so its tools find standard headers)
     include-what-you-use
   ];
 >>>>>>> a63e859 (ci: Provide IWYU only in non-minimal shells)
