@@ -542,12 +542,18 @@ ClientParam<Accessor, Types...> MakeClientParam(Types&&... values)
     return {std::forward<Types>(values)...};
 }
 
+//! Terminal node in the server-side invoke chain.
+//! ReturnAccessor = void for void methods; for non-void methods it is the
+//! capnp Accessor for the result field. The code generator emits either
+//! ServerCall<void>() [void] or ServerCall<Accessor<Result,...>>() [non-void].
+template <typename ReturnAccessor = void>
 struct ServerCall
 {
     // FIXME: maybe call call_context.releaseParams()
     template <typename ServerContext, typename... Args>
-    decltype(auto) invoke(ServerContext& server_context, TypeList<>, Args&&... args) const
+    void invoke(ServerContext& server_context, TypeList<>, Args&&... args) const
     {
+<<<<<<< HEAD
         // Release cancel_lock while executing the method, because the method
         // can take arbitrarily long to return, and the event loop will need the
         // lock itself in on_cancel if the call is canceled. If the call was
@@ -564,6 +570,91 @@ struct ServerCall
                 typename decltype(server_context.call_context.getParams())::Reads
             >::invoke(server_context, std::forward<Args>(args)...);
         });
+||||||| parent of 4bb33fe (proxy: eliminate move-constructor requirements for IPC return types)
+        // If cancel_lock is set, release it while executing the method, and
+        // reacquire it afterwards. The lock is needed to prevent params and
+        // response structs from being deleted by the event loop thread if the
+        // request is canceled, so it is only needed before and after method
+        // execution. It is important to release the lock during execution
+        // because the method can take arbitrarily long to return and the event
+        // loop will need the lock itself in on_cancel if the call is canceled.
+        if (server_context.cancel_lock) server_context.cancel_lock->m_lock.unlock();
+        return TryFinally(
+            [&]() -> decltype(auto) {
+                return ProxyServerMethodTraits<
+                    typename decltype(server_context.call_context.getParams())::Reads
+                >::invoke(server_context, std::forward<Args>(args)...);
+            },
+            [&] {
+                if (server_context.cancel_lock) server_context.cancel_lock->m_lock.lock();
+                // If the IPC request was canceled, throw InterruptException
+                // because there is no point continuing and trying to fill the
+                // call_context.getResults() struct. It's also important to stop
+                // executing because the connection may have been destroyed as
+                // described in https://github.com/bitcoin/bitcoin/issues/34250
+                // and there could be invalid references to the destroyed
+                // Connection object if this continued.
+                // If the IPC method itself threw an exception, the
+                // InterruptException thrown below will take precedence over it.
+                // Since the call has been canceled that exception can't be
+                // returned to the caller, so it needs to be discarded like
+                // other result values.
+                if (server_context.request_canceled) throw InterruptException{"canceled"};
+            });
+=======
+        // If cancel_lock is set, release it while executing the method, and
+        // reacquire it afterwards. The lock is needed to prevent params and
+        // response structs from being deleted by the event loop thread if the
+        // request is canceled, so it is only needed before and after method
+        // execution. It is important to release the lock during execution
+        // because the method can take arbitrarily long to return and the event
+        // loop will need the lock itself in on_cancel if the call is canceled.
+        if (server_context.cancel_lock) server_context.cancel_lock->m_lock.unlock();
+        InvokeContext& invoke_context = server_context;
+        // Return type of the invoked method, used below to forward the result
+        // to BuildField with its original value category: by-value/rvalue
+        // results are moved from the temporary stored by TryFinally, while
+        // lvalue-reference results are passed through as lvalues.
+        using MethodResult = decltype(ProxyServerMethodTraits<
+            typename decltype(server_context.call_context.getParams())::Reads
+        >::invoke(server_context, std::forward<Args>(args)...));
+        TryFinally(
+            [&]() -> decltype(auto) {
+                return ProxyServerMethodTraits<
+                    typename decltype(server_context.call_context.getParams())::Reads
+                >::invoke(server_context, std::forward<Args>(args)...);
+            },
+            [&](auto* result) {
+                if (server_context.cancel_lock) server_context.cancel_lock->m_lock.lock();
+                // If the IPC request was canceled, throw InterruptException
+                // because there is no point continuing and trying to fill the
+                // call_context.getResults() struct. It's also important to stop
+                // executing because the connection may have been destroyed as
+                // described in https://github.com/bitcoin/bitcoin/issues/34250
+                // and there could be invalid references to the destroyed
+                // Connection object if this continued.
+                // If the IPC method itself threw an exception, the
+                // InterruptException thrown below will take precedence over it.
+                // Since the call has been canceled that exception can't be
+                // returned to the caller, so it needs to be discarded like
+                // other result values.
+                if (server_context.request_canceled) throw InterruptException{"canceled"};
+                // result is null if the method threw; skip serialization in that case.
+                if constexpr (!std::is_void_v<ReturnAccessor>) {
+                    if (result) {
+                        // getResults() is safe to call here since the cancel check above
+                        // ensures the connection is still alive.
+                        auto&& results = server_context.call_context.getResults();
+                        // Forward *result with MethodResult's value category so
+                        // move-only results (e.g. vector<unique_ptr<Interface>>)
+                        // can be moved into the response rather than copied.
+                        BuildField(TypeList<std::remove_reference_t<MethodResult>>(),
+                            invoke_context, Make<StructField, ReturnAccessor>(results),
+                            static_cast<MethodResult&&>(*result));
+                    }
+                }
+            });
+>>>>>>> 4bb33fe (proxy: eliminate move-constructor requirements for IPC return types)
     }
 };
 
@@ -576,22 +667,6 @@ struct ServerDestroy
         // waits for the event loop thread, which can be blocked on the lock in
         // on_cancel if the call is canceled.
         server_context.unlocked([&] { server_context.proxy_server.invokeDestroy(std::forward<Args>(args)...); });
-    }
-};
-
-template <typename Accessor, typename Parent>
-struct ServerRet : Parent
-{
-    ServerRet(Parent parent) : Parent(parent) {}
-
-    template <typename ServerContext, typename... Args>
-    void invoke(ServerContext& server_context, TypeList<>, Args&&... args) const
-    {
-        auto&& result = Parent::invoke(server_context, TypeList<>(), std::forward<Args>(args)...);
-        auto&& results = server_context.call_context.getResults();
-        InvokeContext& invoke_context = server_context;
-        BuildField(TypeList<decltype(result)>(), invoke_context, Make<StructField, Accessor>(results),
-            std::forward<decltype(result)>(result));
     }
 };
 
@@ -876,7 +951,10 @@ extern std::atomic<int> server_reqs;
 //! Entry point called by generated server code that looks like:
 //!
 //! kj::Promise<void> ProxyServer<InterfaceName>::methodName(CallContext call_context) {
-//!     return serverInvoke(*this, call_context, MakeServerField<0, ...>(MakeServerField<1, ...>(Make<ServerRet, ...>(ServerCall()))));
+//!     return serverInvoke(*this, call_context,
+//!         MakeServerField<1, ...>(ServerCall<...>()));  // non-void
+//!     return serverInvoke(*this, call_context,
+//!         MakeServerField<0, ...>(ServerCall<void>()));  // void
 //! }
 //!
 //! Ellipses above are where generated Accessor<> type declarations are inserted.
