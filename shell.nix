@@ -98,13 +98,19 @@ in crossPkgs.mkShell {
     automake
     cmakeBuild
     git
+<<<<<<< HEAD
     include-what-you-use
     libtool
+||||||| parent of f70adc2 (ci: Provide IWYU only in non-minimal shells)
+    include-what-you-use
+=======
+>>>>>>> f70adc2 (ci: Provide IWYU only in non-minimal shells)
     ninja
     pkg-config
   ] ++ lib.optional (gcc != null) gcc ++ lib.optionals (!minimal) [
     clang
     clang-tools
+    include-what-you-use
   ];
 
   CC = if gcc == null then null else "${gcc}/bin/gcc";
