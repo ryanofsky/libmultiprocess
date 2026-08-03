@@ -107,7 +107,14 @@ in crossPkgs.mkShell {
     clang
     valgrind
     clang-tools
+<<<<<<< HEAD
   ] ++ lib.optional (gcc != null) gcc;
+||||||| parent of a63e859 (ci: Provide IWYU only in non-minimal shells)
+  ];
+=======
+    include-what-you-use
+  ];
+>>>>>>> a63e859 (ci: Provide IWYU only in non-minimal shells)
 
   CC = if gcc == null then null else "${gcc}/bin/gcc";
   CXX = if gcc == null then null else "${gcc}/bin/g++";
