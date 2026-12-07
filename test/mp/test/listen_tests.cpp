@@ -19,12 +19,14 @@
 #include <kj/function.h>
 #include <kj/memory.h>
 #include <kj/test.h>
+#include <iterator>
 #include <memory>
 #include <mp/proxy.h>
 #include <mp/proxy-io.h>
 #include <mp/util.h>
 #include <ratio> // IWYU pragma: keep
 #include <optional>
+#include <ranges> // IWYU pragma: keep
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -140,6 +142,15 @@ public:
         (**m_loop_ref).sync([&] {
             m_listener->stop();
         });
+    }
+
+    size_t ListenerCount()
+    {
+        size_t count{0};
+        (**m_loop_ref).sync([&] {
+            count = static_cast<size_t>(std::ranges::distance((**m_loop_ref).listeners()));
+        });
+        return count;
     }
 
     bool IsStopped()
@@ -287,8 +298,10 @@ KJ_TEST("ListenConnections stop closes socket and keeps existing connections")
     KJ_EXPECT(client->client->add(1, 2) == 3);
 
     KJ_EXPECT(!server.IsStopped());
+    KJ_EXPECT(server.ListenerCount() == 1);
     server.StopListening();
     KJ_EXPECT(server.IsStopped());
+    KJ_EXPECT(server.ListenerCount() == 0);
 
     // Listening socket is closed, so new connections are refused.
     KJ_EXPECT(server.listener.TryConnect() == -1);
@@ -299,6 +312,19 @@ KJ_TEST("ListenConnections stop closes socket and keeps existing connections")
     // Calling stop() again is a safe no-op.
     server.StopListening();
     KJ_EXPECT(server.ConnectedCount() == 1);
+}
+
+KJ_TEST("ListenConnections keeps listening after the returned pointer is dropped")
+{
+    ListenSetup server;
+    // Dropping the only pointer outside the event loop must not stop the
+    // listener, because EventLoop::m_listeners still holds it.
+    server.m_listener.reset();
+    KJ_EXPECT(server.ListenerCount() == 1);
+
+    auto client = std::make_unique<ClientSetup>(server.listener.MakeConnectedSocket());
+    server.WaitForConnectedCount(1);
+    KJ_EXPECT(client->client->add(1, 2) == 3);
 }
 
 KJ_TEST("ListenConnections stop at connection limit does not resume accepting")

@@ -20,7 +20,6 @@
 #include <functional>
 #include <kj/function.h>
 #include <kj/io.h>
-#include <kj/tuple.h> // IWYU pragma: export
 #include <map>
 #include <memory>
 #include <optional>
@@ -303,6 +302,13 @@ public:
     //! View of incoming connections yielding Connection& for each entry.
     auto incomingConnections() { return std::views::all(m_incoming_connections); }
 
+    //! Type of m_listeners list.
+    using Listeners = std::list<std::shared_ptr<Listener>>;
+
+    //! View of listeners that have not been stopped, yielding
+    //! std::shared_ptr<Listener>& for each entry.
+    auto listeners() { return std::views::all(m_listeners); }
+
     //! Process name included in thread names so combined debug output from
     //! multiple processes is easier to understand.
     const char* m_exe_name;
@@ -350,6 +356,12 @@ public:
 
     //! List of connections.
     Connections m_incoming_connections;
+
+    //! Listeners created by ListenConnections() that have not been stopped.
+    //! Holding them here keeps them accepting connections after callers drop
+    //! the pointers ListenConnections() returns. Listener::stop() removes
+    //! them, and loop() stops any that are left before it returns.
+    Listeners m_listeners;
 
     //! Logging options
     LogOptions m_log_opts;
@@ -957,11 +969,10 @@ struct Listener
 {
     explicit Listener(EventLoop& loop,
         kj::Own<kj::ConnectionReceiver>&& receiver,
-        std::optional<size_t> max_connections,
-        kj::Function<void()> on_stop)
-        : m_receiver(kj::mv(receiver)),
+        std::optional<size_t> max_connections)
+        : m_loop(loop),
+          m_receiver(kj::mv(receiver)),
           m_accept_tasks(std::in_place, loop.m_error_handler),
-          m_on_stop(kj::mv(on_stop)),
           m_max_connections(max_connections) {}
 
     bool atCapacity() const
@@ -969,35 +980,32 @@ struct Listener
         return m_max_connections && m_active_connections >= *m_max_connections;
     }
 
-    //! Stop accepting new connections and close the listening socket.
-    //! Must be called on the event loop thread. Does not disconnect already
-    //! accepted connections.
+    //! Stop accepting new connections and close the listening socket. Must be
+    //! called on the event loop thread. Does not disconnect already accepted
+    //! connections. After this, the listener holds no event loop resources and
+    //! can be destroyed on any thread.
     void stop()
     {
-        // Reset m_accept_tasks even if already stopped. After an accept() error
-        // the error callback can't destroy the TaskSet it is running inside, so
-        // it is destroyed here. The TaskSet is empty by then, but resetting it
-        // means that after stop() the listener holds no KJ objects that belong
-        // to the event loop.
         m_accept_tasks.reset();
-        stopImpl();
+        m_receiver = nullptr;
+        // Remove the listener from EventLoop::m_listeners so the event loop
+        // stops keeping it alive.
+        if (m_loop_it) {
+            const auto it{*m_loop_it};
+            m_loop_it.reset();
+            // Erase last: the event loop's pointer can be the last reference,
+            // so this can destroy the listener.
+            m_loop.m_listeners.erase(it);
+        }
     }
 
     //! Return whether the listener has stopped accepting connections.
     //! Must be called on the event loop thread.
     bool stopped() const { return !m_receiver; }
 
-    //! Close the listening socket and notify m_on_stop without destroying
-    //! m_accept_tasks. Used by stop() and by the accept() error handler,
-    //! which runs inside m_accept_tasks and cannot destroy it synchronously.
-    void stopImpl()
-    {
-        if (!m_receiver) return;
-        m_receiver = nullptr;
-        auto on_stop{kj::mv(m_on_stop)};
-        on_stop();
-    }
-
+    EventLoop& m_loop;
+    //! Position in EventLoop::m_listeners, unset after stop().
+    std::optional<EventLoop::Listeners::iterator> m_loop_it;
     //! Listening socket. Reset when stopped to close the socket, so new
     //! clients get "connection refused" and clients in the backlog are
     //! disconnected. Null after the listener stops, from stop() or after an
@@ -1007,9 +1015,6 @@ struct Listener
     //! EventLoop::m_task_set so stop() can cancel the pending accept
     //! immediately by destroying it.
     std::optional<kj::TaskSet> m_accept_tasks;
-    //! Called once when the listener stops, whether from stop() or after an
-    //! accept() error.
-    kj::Function<void()> m_on_stop;
     std::optional<size_t> m_max_connections;
     size_t m_active_connections{0};
 };
@@ -1022,8 +1027,8 @@ void _Listen(const std::shared_ptr<Listener>& listener, EventLoop& loop, InitImp
     auto* receiver = listener->m_receiver.get();
     // Callbacks capture a weak_ptr because the listener owns m_accept_tasks,
     // which owns the accept() promise, so a shared_ptr capture would be a
-    // reference cycle. The listener is kept alive by the shutdown task in
-    // ListenConnections() until it is stopped.
+    // reference cycle. The listener is kept alive by EventLoop::m_listeners
+    // until it is stopped.
     std::weak_ptr<Listener> weak_listener{listener};
     listener->m_accept_tasks->add(receiver->accept().then(
         [&loop, &init, weak_listener](kj::Own<kj::AsyncIoStream>&& stream) {
@@ -1042,10 +1047,14 @@ void _Listen(const std::shared_ptr<Listener>& listener, EventLoop& loop, InitImp
             });
             _Listen<InitInterface>(listener, loop, init);
         },
-        [weak_listener](auto&& e) {
+        [&loop, weak_listener](auto&& e) {
             auto listener = weak_listener.lock();
             assert(listener);
-            listener->stopImpl();
+            // Close the socket now, so new clients are refused. stop() can't
+            // be called here, because this callback is running inside
+            // m_accept_tasks, so call it from a separate task.
+            listener->m_receiver = nullptr;
+            loop.m_task_set->add(kj::evalLater([listener] { listener->stop(); }));
             throw kj::mv(e);
         }));
 }
@@ -1075,30 +1084,11 @@ std::shared_ptr<Listener> ListenConnections(EventLoop& loop, SocketId fd, InitIm
 {
     std::shared_ptr<Listener> listener;
     loop.sync([&]() {
-        auto stopped{kj::newPromiseAndFulfiller<void>()};
         listener = std::make_shared<Listener>(
             loop,
             loop.m_io_context.lowLevelProvider->wrapListenSocketFd(fd, kj::LowLevelAsyncIoProvider::TAKE_OWNERSHIP),
-            max_connections,
-            [fulfiller = kj::mv(stopped.fulfiller)]() mutable { fulfiller->fulfill(); });
-        // Add a task to m_task_set that holds a reference to the listener and
-        // calls stop() when the task is destroyed. This happens in one of two
-        // ways:
-        //
-        // - If the event loop exits before the listener is stopped, destroying
-        //   m_task_set destroys the task, and stop() releases the socket and
-        //   pending accept on the event loop thread while it is still running.
-        //   This is the case the stop() call is for.
-        // - If the listener is stopped first, stopImpl() fulfills the `stopped`
-        //   promise, the task completes and releases its reference, and the
-        //   extra stop() call is harmless.
-        //
-        // Holding the reference until then keeps the listener alive while it is
-        // accepting, since the accept callbacks only hold weak pointers and
-        // callers can drop the returned pointer. Once stopped, the listener
-        // holds no event loop resources and the caller can destroy it on any
-        // thread.
-        loop.m_task_set->add(stopped.promise.attach(kj::defer([listener] { listener->stop(); })));
+            max_connections);
+        listener->m_loop_it = loop.m_listeners.insert(loop.m_listeners.end(), listener);
         _Listen<InitInterface>(listener, loop, init);
     });
     return listener;

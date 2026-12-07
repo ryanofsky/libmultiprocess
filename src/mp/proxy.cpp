@@ -274,6 +274,13 @@ void EventLoop::loop()
     m_stop_promise_fulfiller_pair.promise.wait(m_io_context.waitScope);
 
     MP_LOG(*this, Log::Info) << "EventLoop::loop done, cancelling event listeners.";
+    // Stop listeners while the event loop is still running, so their sockets
+    // and pending accepts are released on this thread even if callers still
+    // hold pointers to them.
+    while (!m_listeners.empty()) {
+        const std::shared_ptr<Listener> listener{m_listeners.front()};
+        listener->stop();
+    }
     m_task_set.reset();
     MP_LOG(*this, Log::Info) << "EventLoop::loop bye.";
     const Lock lock(m_mutex);
